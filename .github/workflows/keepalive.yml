@@ -1,0 +1,37 @@
+# Keep the collectors running when nobody touches the repo.
+#
+# GitHub switches off every scheduled workflow in a public repository after
+# 60 days with no repository activity. For BrickMargin that would silently
+# stop the fast lane, the daily deal sweep, the value refresh, the freshness
+# check, the weekly Top 10 and the alert emails — the Discord would just go
+# quiet. This workflow commits a one-line date stamp on the 1st of every
+# month, which counts as activity and resets the 60-day clock. Uploading
+# this file is itself activity, so the clock resets the moment it lands.
+name: Keep schedules alive
+
+on:
+  schedule:
+    - cron: '41 14 1 * *'      # 1st of each month, 14:41 UTC (off the busy top of the hour)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  stamp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit a date stamp
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "keepalive $(date -u +%F)"
+          git push
