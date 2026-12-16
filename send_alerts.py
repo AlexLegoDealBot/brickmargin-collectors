@@ -41,11 +41,42 @@ from datetime import datetime, timedelta, timezone
 import requests
 from supabase import create_client
 
-VERSION = "2.3-logfix"
+VERSION = "2.4-dont-alert-default"
 
 MIN_SAMPLE = 5          # listings behind a reading, matching lib/movement.ts
 MAX_MOVE_PCT = 25       # above this it's an artefact, not a price move
 RETIRE_DAYS = 60
+
+
+def default_is_off(prof):
+    """True when the member chose "Don't alert me" as the default for new sets.
+    Settings stores that choice as a zero threshold on the profile."""
+    v = prof.get("alert_drop_pct")
+    try:
+        return v is not None and float(v) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def has_own_rule(watch):
+    """A set configured on its Watchlist card carries its own percentage or target price."""
+    return bool(watch.get("target_drop_pct")) or watch.get("target_price") is not None
+
+
+def move_threshold(watch, prof):
+    """The percent move that counts as news for one watched set: the set's own
+    figure, else the member's default, else 5. Zero means no value-move alerts.
+
+    The old `own or default or 5` treated a default of zero as "not set" and
+    fell through to 5, so "Don't alert me" still produced emails."""
+    own = watch.get("target_drop_pct")
+    if own:
+        return float(own)
+    v = prof.get("alert_drop_pct")
+    try:
+        return 5.0 if v is None else float(v)
+    except (TypeError, ValueError):
+        return 5.0
 
 
 def require(name):
@@ -412,6 +443,10 @@ def main():
         # Consent is the gate. Nobody is emailed who hasn't ticked the box.
         if not prof.get("email_opt_in"):
             continue
+        # "Don't alert me" as the default: a set with no rule of its own stays
+        # quiet, exactly like a set switched off on its card.
+        if default_is_off(prof) and not has_own_rule(w):
+            continue
         by_user.setdefault(w["user_id"], []).append(w["set_num"])
 
     sent_rows, emails = [], 0
@@ -447,9 +482,8 @@ def main():
 
             # --- price move ---
             # This set's own threshold, else the person's, else 5%.
-            threshold = float(w_by_set.get(set_num, {}).get("target_drop_pct")
-                              or prof.get("alert_drop_pct") or 5)
-            if prof.get("alert_price", True):
+            threshold = move_threshold(w_by_set.get(set_num, {}), prof)
+            if prof.get("alert_price", True) and threshold > 0:
                 rows = history.get(set_num, [])
                 if len(rows) >= 2:
                     now_v = float(rows[0]["median_sold"])
