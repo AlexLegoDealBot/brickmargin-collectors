@@ -41,11 +41,63 @@ from datetime import datetime, timedelta, timezone
 import requests
 from supabase import create_client
 
-VERSION = "2.3-logfix"
+VERSION = "2.4-dont-alert-default"
 
 MIN_SAMPLE = 5          # listings behind a reading, matching lib/movement.ts
 MAX_MOVE_PCT = 25       # above this it's an artefact, not a price move
 RETIRE_DAYS = 60
+
+
+def default_is_off(prof):
+    """True when the member chose "Don't alert me" as the default for new sets.
+    Settings stores that choice as a zero threshold on the profile."""
+    v = prof.get("alert_drop_pct")
+    try:
+        return v is not None and float(v) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def has_own_rule(watch):
+    """A set configured on its Watchlist card carries its own percentage or target price."""
+    return bool(watch.get("target_drop_pct")) or watch.get("target_price") is not None
+
+
+def watch_is_quiet(watch, prof):
+    """
+    True when this watched set must not produce an alert email at all.
+
+    In order: the set is switched off on its card; the member switched all
+    Watchlist emails off; the member never ticked the consent box (consent is
+    the gate, nobody is emailed without it); or the member's default is
+    "Don't alert me" and the set has no rule of its own.
+
+    The weekly digest is separate (send_digest.py): it honours the master
+    switch and consent, and lists every watched set regardless of these rules.
+    """
+    if watch.get("notify_email") is False:
+        return True
+    if prof.get("notify_all") is False:
+        return True
+    if not prof.get("email_opt_in"):
+        return True
+    return default_is_off(prof) and not has_own_rule(watch)
+
+
+def move_threshold(watch, prof):
+    """The percent move that counts as news for one watched set: the set's own
+    figure, else the member's default, else 5. Zero means no value-move alerts.
+
+    The old `own or default or 5` treated a default of zero as "not set" and
+    fell through to 5, so "Don't alert me" still produced emails."""
+    own = watch.get("target_drop_pct")
+    if own:
+        return float(own)
+    v = prof.get("alert_drop_pct")
+    try:
+        return 5.0 if v is None else float(v)
+    except (TypeError, ValueError):
+        return 5.0
 
 
 def require(name):
@@ -402,15 +454,8 @@ def main():
 
     by_user = {}
     for w in watches:
-        # Per-set and per-person switches. A watch with email off, or a
-        # person who turned everything off, never generates an email.
-        if w.get("notify_email") is False:
-            continue
         prof = profiles.get(w["user_id"]) or {}
-        if prof.get("notify_all") is False:
-            continue
-        # Consent is the gate. Nobody is emailed who hasn't ticked the box.
-        if not prof.get("email_opt_in"):
+        if watch_is_quiet(w, prof):
             continue
         by_user.setdefault(w["user_id"], []).append(w["set_num"])
 
@@ -447,9 +492,8 @@ def main():
 
             # --- price move ---
             # This set's own threshold, else the person's, else 5%.
-            threshold = float(w_by_set.get(set_num, {}).get("target_drop_pct")
-                              or prof.get("alert_drop_pct") or 5)
-            if prof.get("alert_price", True):
+            threshold = move_threshold(w_by_set.get(set_num, {}), prof)
+            if prof.get("alert_price", True) and threshold > 0:
                 rows = history.get(set_num, [])
                 if len(rows) >= 2:
                     now_v = float(rows[0]["median_sold"])
