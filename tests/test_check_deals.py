@@ -25,7 +25,9 @@ class Result:
 
 class Query:
     def __init__(self, db, table): self.db, self.table, self.f, self._order, self._limit, self._update, self._count = db, table, [], None, None, None, False
-    def select(self, cols, count=None): self._count = count == "exact"; return self
+    def select(self, cols, count=None):
+        if "shipping_known" in cols and not self.db.marks: raise Exception("column deals.shipping_known does not exist")
+        self._count = count == "exact"; return self
     def update(self, fields): self._update = fields; return self
     def is_(self, col, val): self.f.append(lambda r: r.get(col) is None); return self
     def eq(self, col, val): self.f.append(lambda r: r.get(col) == val); return self
@@ -45,7 +47,7 @@ class Query:
         return Result([copy.deepcopy(r) for r in rows], total if self._count else None)
 
 class DB:
-    def __init__(self, rows): self.rows, self.writes = rows, 0
+    def __init__(self, rows, marks=False): self.rows, self.writes, self.marks = rows, 0, marks     # marks: the shipping_known column is there
     def table(self, name): return Query(self, name)
     def rpc(self, name): return types.SimpleNamespace(execute=lambda: Result(0))
 
@@ -75,8 +77,8 @@ def deal(item_id, hours, total=70.0, ship=0.0, score=5.0, **extra):
 
 
 class Recheck(unittest.TestCase):
-    def run_job(self, rows, ebay, max_checks=25, probe=False):
-        db, calls = DB(rows), []
+    def run_job(self, rows, ebay, max_checks=25, probe=False, marks=False):
+        db, calls = DB(rows, marks), []
         def get(url, **kw):
             iid = url.rsplit("/", 1)[1]; calls.append(iid); return ebay[iid]
         cd.create_client = lambda *a, **k: db
@@ -144,6 +146,14 @@ class Recheck(unittest.TestCase):
         self.assertEqual(db.writes, 0)
         self.assertEqual(after, before)
         self.assertTrue(calls)
+
+    def test_shipping_not_stated_is_renewed_and_marked(self):
+        before = {r["item_id"]: dict(r) for r in self.rows()}
+        after, _, _ = self.run_job(self.rows(), self.EBAY, marks=True)
+        self.assertGreater(after["C"]["last_seen"], before["C"]["last_seen"])     # the item price was re-read
+        self.assertEqual((after["C"]["item_price"], after["C"]["shipping_known"]), (70.0, False))
+        self.assertIs(after["A"]["shipping_known"], True)
+        self.assertNotIn("shipping_known", self.run_job(self.rows(), self.EBAY)[0]["A"])     # no column yet: never written
 
     def test_decide(self):
         d = deal("X", 5.0)

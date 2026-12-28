@@ -22,9 +22,11 @@ This runs every hour and does two jobs.
      - everything the site displays confirmed: price and shipping are
        rewritten to the cent, title, seller, feedback and photo are
        refreshed, and only then is last_seen renewed
-     - still listed but shipping, price or condition not stated: left as it
-       is and NOT renewed, so the site lets it lapse instead of showing a
-       detail nobody confirmed
+     - still listed but price or condition not stated: left as it is and NOT
+       renewed, so the site lets it lapse instead of showing a detail nobody
+       confirmed
+     - shipping not stated: renewed and marked (shipping_known = false), and
+       the site shows the item price with "Check shipping on eBay"
   2. Retires instant-lane deals nobody has confirmed for FAST_EXPIRE_HOURS
      (default 24) — those listings are usually gone within hours — and
      anything at all unconfirmed for 48 hours.
@@ -48,6 +50,7 @@ from urllib3.util.retry import Retry
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from supabase import create_client                                                     # noqa: E402
 from collect_deals import get_token, shipping_cost, money, log, num_env, condition_of   # noqa: E402
+from shipping import has_shipping_known                                                 # noqa: E402
 
 VERSION = "1.1-full-refresh"
 
@@ -172,7 +175,7 @@ def read_details(d):
     }
 
 
-def decide(d, live):
+def decide(d, live, marks=False):
     """
     What one successful lookup means for a stored deal `d`.
 
@@ -184,7 +187,8 @@ def decide(d, live):
 
     A check that confirms only that the listing exists must never reset the
     clock: the site would go on showing a price, shipping charge or condition
-    that nobody re-read.
+    that nobody re-read. Shipping is the one detail that may be missing, and
+    only when `marks` says the database can record that (shipping_known).
     """
     cond = live.get("condition")
     if cond is None:
@@ -193,14 +197,17 @@ def decide(d, live):
         return ("retire", f"condition is now {cond}")
     if live.get("price") is None:
         return ("hold", "no price stated")
-    if live.get("shipping") is None:
+    known = live.get("shipping") is not None
+    if not known and not marks:
         return ("hold", "shipping not stated")
     if not live.get("title"):
         return ("hold", "no title stated")
     upd = reprice(d, live["price"], live["shipping"])
     if upd is None:
-        return ("retire", f"now ${live['price'] + live['shipping']:,.2f}, no longer a deal")
+        return ("retire", f"now ${live['price'] + (live['shipping'] or 0):,.2f}, no longer a deal")
     fields = dict(upd)
+    if marks:
+        fields["shipping_known"] = known
     fields["title"] = live["title"][:300]
     # Nullable on the table: what eBay did not state is cleared, not left stale.
     fields["seller"] = live.get("seller")
@@ -239,6 +246,7 @@ def main():
         sys.exit("ERROR: SUPABASE_URL and SUPABASE_SERVICE_KEY are required")
     client = create_client(SB, KEY)
     tok = get_token()
+    marks = has_shipping_known(client)
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
 
@@ -287,7 +295,7 @@ def main():
                 if not PROBE:
                     client.table("deals").update({"gone_at": stamp}).eq("item_id", d["item_id"]).execute()
                 continue
-            verdict = decide(d, res[1])
+            verdict = decide(d, res[1], marks)
             if verdict[0] == "retire":
                 key = "retired: condition changed" if verdict[1].startswith("condition") else "retired: no longer a deal"
                 tally[key] += 1

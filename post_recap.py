@@ -38,6 +38,7 @@ os.environ.setdefault("EBAY_APP_ID", "not-used-by-the-recap")
 os.environ.setdefault("EBAY_CERT_ID", "not-used-by-the-recap")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_deals import is_relevant, looks_partial, MAX_DISCOUNT, MSRP_FLOOR_NEW   # noqa: E402
+from shipping import is_stated                                                  # noqa: E402
 
 VERSION = "1.0"
 
@@ -84,8 +85,7 @@ def week_of_deals(client, since):
     deals = []
     for part in chunks(ids):
         deals += (client.table("deals")
-                  .select("item_id,set_num,title,seller,total_price,msrp,market_value,deal_type,"
-                          "pct_off_msrp,discount_pct,item_url,gone_at,condition")
+                  .select("*")
                   .in_("item_id", part).execute()).data or []
     return deals
 
@@ -132,6 +132,8 @@ def pick(deals, sets):
     best = {}
     for d in deals:
         if (d.get("condition") or "new") != "new" or d["item_id"] in flagged or d.get("seller") in bad_sellers:
+            continue
+        if not is_stated(d):                    # the list says what each one saved, which needs the shipping
             continue
         retail = d.get("deal_type") == "retail" and d.get("msrp")
         ref = float(d["msrp"]) if retail else float(d.get("market_value") or 0)
