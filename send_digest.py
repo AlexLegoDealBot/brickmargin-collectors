@@ -18,6 +18,7 @@ import os, sys
 from datetime import datetime, timedelta, timezone
 import requests
 from supabase import create_client
+from shipping import is_stated
 
 SB = os.environ.get("SUPABASE_URL", "").strip(); KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 RESEND = os.environ.get("RESEND_API_KEY", "").strip()
@@ -63,8 +64,8 @@ old = {}
 for c in ((client.table("comps").select("set_num,median_sold,observed_at").in_("set_num", nums)
            .lte("observed_at", week).order("observed_at", desc=True).execute()).data or []):
     old.setdefault(c["set_num"], c["median_sold"])
-deals = {d["set_num"]: d for d in ((client.table("live_deals").select("set_num,total_price,item_url,pct_off_msrp,discount_pct")
-         .in_("set_num", nums).execute()).data or [])}
+deals = {d["set_num"]: d for d in ((client.table("live_deals").select("*")
+         .in_("set_num", nums).execute()).data or []) if is_stated(d)}
 
 sent = 0
 for uid, sets in by_user.items():

@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 from supabase import create_client
+from shipping import is_stated
 
 VERSION = "2.3-logfix"
 
@@ -373,8 +374,10 @@ def main():
 
     deals = {}
     for d in (client.table("live_deals")
-              .select("set_num,total_price,deal_type,pct_off_msrp,discount_pct,item_url,image_url")
+              .select("*")
               .in_("set_num", set_nums).execute()).data or []:
+        if not is_stated(d):                    # the email says every price includes shipping
+            continue
         prior = deals.get(d["set_num"])
         if not prior or d["total_price"] < prior["total_price"]:
             deals[d["set_num"]] = d

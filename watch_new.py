@@ -87,12 +87,13 @@ usd = lambda n: f"${float(n):,.2f}"
 #     definition of what counts as a real, whole, sealed set ---------------
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_deals import (                      # noqa: E402
-    is_relevant, shipping_cost, condition_of, description_rejects,
+    is_relevant, shipping_cost, shipping_estimate, condition_of, description_rejects,
     MIN_FEEDBACK, MIN_FEEDBACK_COUNT,
     # The fast lane skipped these four and posted single bags, sails and
     # advent pieces to #best-deals as 70-92% off. Same gates as the slow lane.
     looks_partial, new_is_sealed, REQUIRE_SEALED_NEW, MAX_DISCOUNT, MSRP_FLOOR_NEW,
 )
+from shipping import has_shipping_known                                       # noqa: E402
 
 EBAY = "https://api.ebay.com"
 
@@ -105,15 +106,27 @@ def token():
     r.raise_for_status()
     return r.json()["access_token"]
 
+# Many sellers charge by distance, and eBay leaves their shipping cost out
+# unless the search says where to. This is Kansas City, the middle of the
+# country, so "is it a deal?" is judged on a real figure. Never a member's
+# address, and never shown as the price anyone will pay.
+SHIP_TO_ZIP = (os.environ.get("SHIP_TO_ZIP") or "64106").strip()
+
+
 def newest(tok, limit=200):
     """Everything LEGO listed most recently, newest first."""
+    global SHIP_TO_ZIP
+    where = {"X-EBAY-C-ENDUSERCTX": f"contextualLocation=country%3DUS%2Czip%3D{SHIP_TO_ZIP}"} if SHIP_TO_ZIP else {}
     r = HTTP.get(f"{EBAY}/buy/browse/v1/item_summary/search",
-        headers={"Authorization": f"Bearer {tok}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"},
+        headers={"Authorization": f"Bearer {tok}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US", **where},
         params={"q": "lego", "category_ids": "19006", "limit": limit,
                 "sort": "newlyListed", "filter": "conditions:{NEW},buyingOptions:{FIXED_PRICE},itemLocationCountry:US"},
         timeout=30)
     if r.status_code == 429:
         log("  rate limited — backing off 60s"); time.sleep(60); return []
+    if r.status_code == 400 and SHIP_TO_ZIP:
+        log("  eBay refused the search with a ZIP on it — carrying on without one")
+        SHIP_TO_ZIP = ""; return newest(tok, limit)
     if r.status_code != 200:
         log(f"  HTTP {r.status_code}"); return []
     return r.json().get("itemSummaries", []) or []
@@ -139,6 +152,11 @@ def big_image(url: str) -> str:
     if not url:
         return url
     return re.sub(r"/s-l\d+\.", "/s-l1600.", url)
+
+
+def price_text(d):
+    """"$45.00", or "$45.00 + shipping" when eBay didn't state the shipping."""
+    return usd(d["total_price"]) if d.get("shipping_known", True) else f"{usd(d['item_price'])} + shipping"
 
 
 def saving_of(d):
@@ -263,7 +281,9 @@ def announce(d, client):
     saving = (f"You save **{usd(float(d['msrp']) - float(d['total_price']))}** off retail"
               if d.get("msrp") else
               f"About **{usd(float(d['market_value']) - float(d['total_price']))}** under what it resells for")
-    off = (f"{pct:.0f}% under retail" if d.get("deal_type") == "retail" else f"{pct:.0f}% under market")
+    off = "  ·  " + (f"{pct:.0f}% under retail" if d.get("deal_type") == "retail" else f"{pct:.0f}% under market")
+    if not d.get("shipping_known", True):      # no total, so no percentage and no saving to claim
+        band, off, saving = "Check shipping", "", "eBay didn't state the shipping. Check it on the listing before you buy."
 
     embed = {
         # EPN requires every eBay link to say it goes to eBay. It does, three
@@ -274,7 +294,7 @@ def announce(d, client):
         "url": affiliate(d["item_url"]),
         "description": (
             f"**[Buy on eBay →]({affiliate(d['item_url'])})**\n"
-            f"## {usd(d['total_price'])}  ·  {off}\n"
+            f"## {price_text(d)}{off}\n"
             f"{saving}\n\n"
             f"*{d['title'][:140]}*"
         ),
@@ -385,7 +405,7 @@ def flag_for_check(d, why, tok, client):
         "url": link,
         "description": (
             f"**[See it on eBay →]({link})**\n"
-            f"## {usd(d['total_price'])}  ·  {why}\n"
+            f"## {price_text(d)}  ·  {why}\n"
             "A price this far under normal is usually a part, a knock-off or a scam — "
             "and now and then a real steal. Read the description, check the photos "
             "and the seller's feedback before you buy.\n\n"
@@ -483,7 +503,7 @@ def alert_trackers(hits, d, pct, vs_retail, tok, client):
         "title": ((d.get("set_name") or d["title"])[:200] + " — View on eBay"),
         "url": link,
         "description": (f"**[Buy on eBay →]({link})**\n"
-                        f"## {usd(d['total_price'])}  ·  {pct:.0f}% under {'retail' if vs_retail else 'what it resells for'}\n"
+                        f"## {price_text(d)}" + (f"  ·  {pct:.0f}% under {'retail' if vs_retail else 'what it resells for'}" if d.get("shipping_known", True) else "") + "\n"
                         f"*{d['title'][:140]}*"),
         "color": 0x00A3E0,
         "fields": [
@@ -552,6 +572,7 @@ def main():
     log(f"  {len(by_number):,} sets in memory")
 
     tok = token(); seen = set(); posted = 0
+    marks = has_shipping_known(client)
     stop = datetime.now(timezone.utc) + timedelta(minutes=MINUTES)
     sweeps = 0
     tracks_by_set, tracks_at = ({}, 0.0)
@@ -594,8 +615,9 @@ def main():
                 continue
 
             ship = shipping_cost(item)
-            if ship is None:
-                ship = 0.0 if price >= 50 else 8.0      # eBay omits it on free shipping
+            known = ship is not None                    # eBay states free shipping as 0, so a gap never means free
+            if not known:
+                ship = shipping_estimate(item, price)   # to judge the deal by; the posts and the site show "+ shipping"
             total = price + ship
 
             seller = item.get("seller") or {}
@@ -614,17 +636,19 @@ def main():
             # deal rooms and off the website. It goes to #too-good-to-be-true
             # with a warning instead, if that room is set up.
             too_good = None
+            shown, note = (total, "") if known else (price, ", before shipping")   # the percentage is worked out from the price in the post
             if value and (1 - total / value) * 100 > MAX_DISCOUNT:
-                too_good = f"{(1 - total / value) * 100:.0f}% under what it usually sells for"
+                too_good = f"{(1 - shown / value) * 100:.0f}% under what it usually sells for{note}"
             elif msrp and total < msrp * MSRP_FLOOR_NEW:
-                too_good = f"{(1 - total / msrp) * 100:.0f}% under retail"
+                too_good = f"{(1 - shown / msrp) * 100:.0f}% under retail{note}"
             elif not msrp and value and total < value * 0.48:
-                too_good = f"{(1 - total / value) * 100:.0f}% under what it usually sells for"
+                too_good = f"{(1 - shown / value) * 100:.0f}% under what it usually sells for{note}"
             if too_good:
                 if HOOK_CHECK and not PROBE:
                     flag_for_check({
                         "item_id": str(item.get("itemId")), "set_num": row["set_num"],
                         "set_name": row.get("name"), "title": title[:200],
+                        "item_price": round(price, 2), "shipping_known": known,
                         "total_price": round(total, 2), "msrp": msrp, "market_value": value,
                         "seller": seller.get("username"),
                         "feedback_pct": float(seller.get("feedbackPercentage") or 0),
@@ -648,6 +672,7 @@ def main():
                     alert_trackers(hits, {
                         "item_id": str(item.get("itemId")), "set_num": row["set_num"],
                         "set_name": row.get("name"), "title": title[:200],
+                        "item_price": round(price, 2), "shipping_known": known,
                         "total_price": round(total, 2), "msrp": msrp, "market_value": value,
                         "seller": seller.get("username"),
                         "image_url": (item.get("image") or {}).get("imageUrl"),
@@ -676,6 +701,7 @@ def main():
                 "item_id": str(item.get("itemId")), "set_num": row["set_num"],
                 "title": title[:200],
                 "item_price": round(price, 2), "shipping": round(ship, 2), "total_price": round(total, 2),
+                "shipping_known": known,
                 "net_if_flipped": round(net, 2), "retired": bool(row.get("retired_at")),
                 "market_value": value, "msrp": msrp, "pct_off_msrp": off if kind == "retail" else None,
                 "discount_pct": round((1 - total / value) * 100, 2),
@@ -699,7 +725,8 @@ def main():
                     f"{float(f['pct_off_msrp'] or f['discount_pct']):.0f}% off  ({f['deal_type']})")
             if not PROBE:
                 try:
-                    client.table("deals").upsert(found, on_conflict="item_id").execute()
+                    rows = found if marks else [{k: v for k, v in f.items() if k != "shipping_known"} for f in found]
+                    client.table("deals").upsert(rows, on_conflict="item_id").execute()
                     posted += len(found)
                 except Exception as exc:
                     log(f"    database write failed: {str(exc)[:100]}")

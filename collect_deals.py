@@ -64,6 +64,8 @@ HTTP.mount("https://", HTTPAdapter(
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from supabase import create_client
 
+from shipping import has_shipping_known
+
 VERSION = "4.7-strict"
 
 EBAY_OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
@@ -226,8 +228,18 @@ def shipping_cost(item):
     first = options[0]
     if (first.get("shippingCostType") or "").upper() == "CALCULATED":
         return None                      # varies by buyer address; not comparable
-    cost = money(first.get("shippingCost"))
-    return 0.0 if cost is None and first.get("shippingCost") else cost
+    return money(first.get("shippingCost"))   # free shipping is stated as 0; anything unreadable is None
+
+
+def shipping_estimate(item, price):
+    """
+    A working figure for a listing whose shipping eBay didn't state for
+    everyone. Only used to decide whether the listing could be a deal; it is
+    never shown as a price. eBay's own cost for SHIP_TO_ZIP when it gave one
+    (watch_new.py asks), otherwise the old stand-in: $0 at $50 and up, $8 below.
+    """
+    cost = money(((item.get("shippingOptions") or [{}])[0]).get("shippingCost"))
+    return cost if cost is not None else 0.0 if price >= 50 else 8.0
 
 
 # Words that mean "this is not the complete set". The first probe run
@@ -888,6 +900,7 @@ def evaluate(item, set_row):
         "condition": cond,
         "item_price": round(price, 2),
         "shipping": round(ship, 2),
+        "shipping_known": True,              # this scan skips listings whose shipping isn't stated
         "total_price": total,
         "market_value": round(value, 2),
         "discount_pct": round(discount, 2),
@@ -1039,6 +1052,9 @@ def main():
         log("  PROBE — nothing written")
         return
 
+    if not has_shipping_known(client):
+        for d in found:
+            d.pop("shipping_known", None)
     written = 0
     for i in range(0, len(found), 200):
         batch = found[i:i + 200]

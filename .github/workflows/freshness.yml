@@ -30,6 +30,7 @@ jobs:
           EBAY_CERT_ID: ${{ secrets.EBAY_CERT_ID }}
           PROBE: ${{ github.event.inputs.probe || 'false' }}
           MAX_CHECKS: '25'
-          CHECK_AFTER_HOURS: '6'
+          CHECK_AFTER_HOURS: '4'      # the site shows a listing for 6 hours after its last full check
+          DISPLAY_HOURS: '6'
           FAST_EXPIRE_HOURS: '24'
         run: python check_deals.py

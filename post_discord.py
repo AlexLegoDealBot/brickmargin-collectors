@@ -18,6 +18,7 @@ import requests
 
 VERSION = "2.7-fixes"   # check this line after pasting
 from supabase import create_client
+from shipping import is_stated
 
 SB = os.environ.get("SUPABASE_URL", "").strip(); KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 HOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
@@ -106,7 +107,7 @@ usd = lambda n: f"${round(float(n)):,}"
 
 client = create_client(SB, KEY)
 deals = (client.table("live_deals")
-         .select("item_id,set_num,set_name,theme,image_url,total_price,market_value,msrp,pct_off_msrp,discount_pct,margin_pct,score,condition,seller,item_url,deal_type")
+         .select("*")
          .gte("score", MIN_SCORE).order("score", desc=True).limit(60).execute()).data or []
 # Ask about these 60 only. Reading the whole table returned just its first
 # 1,000 rows (of 5,000+), so anything posted later looked unposted — the
@@ -137,13 +138,18 @@ for d in fresh:
     elif d.get("market_value"):
         saving = f"About **{usd(float(d['market_value']) - float(d['total_price']))}** under what it resells for"
 
+    price = f"## {usd(d['total_price'])}  ·  {off}"
+    if not is_stated(d):                       # eBay didn't state the shipping: no total, no percentage, no saving
+        band, price = "Check shipping", f"## {usd(d['item_price'])} + shipping"
+        saving = "eBay didn't state the shipping. Check it on the listing before you buy."
+
     embed = {
         # EPN: every eBay link says it goes to eBay — author line, title, labelled link
         "author": {"name": f"eBay listing · {band} · " + ("under retail" if d.get("deal_type") == "retail" else "under resale"),
                    "icon_url": "https://www.brickmargin.com/brickmargin-round-512.png"},
         "title": f"{d['set_name']} — View on eBay"[:256],
         "url": affiliate(d["item_url"]),
-        "description": f"**[Buy on eBay →]({affiliate(d['item_url'])})**\n## {usd(d['total_price'])}  ·  {off}\n{saving}",
+        "description": f"**[Buy on eBay →]({affiliate(d['item_url'])})**\n{price}\n{saving}",
         "color": colour,
         "image": {"url": re.sub(r"/s-l\d+\.", "/s-l1600.", d["image_url"])} if d.get("image_url") else None,
         "fields": [
