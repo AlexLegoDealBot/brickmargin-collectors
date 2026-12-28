@@ -70,7 +70,7 @@ HTTP.mount("https://", HTTPAdapter(
 from supabase import create_client
 
 # Bump on every edit. Prints in the log so you can confirm which version ran.
-VERSION = "2.7-advent"
+VERSION = "2.8-price-floor"
 
 EBAY_OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 EBAY_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
@@ -358,7 +358,22 @@ def is_relevant(title, num, set_name=None, theme=None):
     return True, "ok"
 
 
-def summarize(items, set_num, set_name=None, theme=None):
+def price_floor(s):
+    """
+    Below this, a listing isn't the set: a quarter of what buyers have paid
+    for it on BrickLink (three or more sealed sales), or of its retail price
+    when there are too few sales to go by. 0 when we know neither.
+
+    Titles alone can't tell: a listing for loose parts can carry the number,
+    the name and the word "new", and three of those are enough to become the
+    set's value. migrations/price_floor.sql applies the same rule to readings
+    already on file.
+    """
+    sold, retail = float(s.get("sold_new") or 0), float(s.get("msrp") or 0)
+    return (sold if sold and (s.get("sold_new_qty") or 0) >= 3 else retail) / 4
+
+
+def summarize(items, set_num, set_name=None, theme=None, floor=0):
     """
     Turn raw listings into a comp row. Returns (row, kept_count, sample) or
     (None, kept_count, sample) when there's too little to be meaningful.
@@ -380,6 +395,8 @@ def summarize(items, set_num, set_name=None, theme=None):
             continue
 
         keep, reason = is_relevant(title, num, set_name, theme)
+        if keep and price < floor:
+            keep, reason = False, f"under ${floor:,.0f}"
         if len(sample) < 8:
             sample.append(("KEEP" if keep else f"drop {reason}",
                            round(price, 2), title[:64]))
@@ -473,7 +490,7 @@ def pick_stale_sets(client, limit):
     has little resale market yet. That absence is itself useful signal.
     """
     resp = (client.table("sets")
-            .select("set_num,name,theme,year_released,comps_last_checked_at")
+            .select("set_num,name,theme,year_released,comps_last_checked_at,msrp,sold_new,sold_new_qty")
             .order("comps_last_checked_at", desc=False, nullsfirst=True)
             .order("year_released", desc=True, nullsfirst=False)
             .limit(limit)
@@ -548,7 +565,8 @@ def main():
             attempted.append(set_num)
             continue
 
-        row, kept, sample = summarize(items, set_num, s.get("name"), s.get("theme"))
+        floor = price_floor(s)
+        row, kept, sample = summarize(items, set_num, s.get("name"), s.get("theme"), floor)
 
         # Keep what we counted. A median with its listings beside it is a
         # number someone can check; a median alone is a number they have to
@@ -562,6 +580,7 @@ def main():
                 if not ok: continue
                 try: price = float(it["price"]["value"])
                 except Exception: continue
+                if price < floor: continue
                 ship = None
                 so = (it.get("shippingOptions") or [{}])[0]
                 if so.get("shippingCost", {}).get("value") is not None:
